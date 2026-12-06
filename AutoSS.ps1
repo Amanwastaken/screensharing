@@ -1000,7 +1000,17 @@ function Start-Process {
 }
 '@
 
-function Invoke-CapturedScript([string]$Title, [string]$Url, [int]$TimeoutSec = 600) {
+# Read a file another process may still have open for writing
+function Read-SharedText([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    try {
+        $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+        $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+        $t = $sr.ReadToEnd(); $sr.Close(); return $t
+    } catch { return '' }
+}
+
+function Invoke-CapturedScript([string]$Title, [string]$Url, [int]$TimeoutSec = 240) {
     $dir = Join-Path $env:TEMP 'AutoSS_full'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $id     = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -1018,13 +1028,31 @@ function Invoke-CapturedScript([string]$Title, [string]$Url, [int]$TimeoutSec = 
         -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$runner`"" `
         -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err
     if (-not $p) { return [pscustomobject]@{ Text = ''; TimedOut = $false } }
-    if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; $timedOut = $true }
-    Start-Sleep -Milliseconds 300
+    # Poll instead of WaitForExit so the time limit always applies, and show that it's still working
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) {
+        # Scripts that end with "Press any key" wait forever in a hidden window - their work is done, so stop them
+        $tail = Read-SharedText $out
+        if ($tail.Length -gt 300) { $tail = $tail.Substring($tail.Length - 300) }
+        if ($tail -match '(?i)press any key|press enter to (exit|close|quit)') {
+            Start-Sleep -Seconds 1
+            & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+            break
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) {
+            & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null   # stop the helper and anything it started
+            $timedOut = $true
+            break
+        }
+        Start-Sleep -Seconds 2
+        if ([int]$sw.Elapsed.TotalSeconds % 30 -lt 2) { Write-Host ("  ...still running ({0:N0}s)" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray }
+    }
+    Write-Host ("  finished in {0:N0}s{1}" -f $sw.Elapsed.TotalSeconds, $(if ($timedOut) { ' (time limit reached, stopped)' } else { '' })) -ForegroundColor DarkGray
+    Start-Sleep -Milliseconds 500
 
-    $text = ''
-    if (Test-Path $out) { $text = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8) }
+    $text = Read-SharedText $out
     # drop colour codes and box/braille art so the report stays readable
-    $text = $text -replace "\x1b\[[0-9;]*[A-Za-z]", '' -replace '[─-▟⠀-⣿]', ''
+    $text = $text -replace "\x1b\[[0-9;]*[A-Za-z]", '' -replace '[\u2500-\u259F\u2800-\u28FF]', ''
     $lines = @($text -split "\r?\n" | ForEach-Object { $_.TrimEnd() } | Where-Object { $_.Trim() })
     if ($lines.Count -gt 400) { $lines = @($lines[0..399]) + "... ($($lines.Count - 400) more lines cut)" }
     Remove-Item -LiteralPath $runner, $out, $err -Force -ErrorAction SilentlyContinue
@@ -1039,10 +1067,10 @@ function Invoke-FullScan {
     foreach ($k in $Script:Checks.Keys) { & $Script:Checks[$k].Fn }
 
     $extras = @(
-        @{ Title = 'Mod analyzer (Yarp)';   Url = $Script:Url.ModAnalyzer
+        @{ Title = 'Mod analyzer (Yarp)';   Url = $Script:Url.ModAnalyzer; Timeout = 420
            Flag = 'CHEAT MOD DETECTED';     FlagText = 'Cheat mod detected by Yarp mod analyzer'
            Warn = 'TAMPERED MOD|DISALLOWED MOD DETECTED'; WarnText = 'Yarp mod analyzer found tampered or disallowed mods' }
-        @{ Title = 'Mod analyzer (Habibi)'; Url = $Script:Url.HabibiAnalyzer
+        @{ Title = 'Mod analyzer (Habibi)'; Url = $Script:Url.HabibiAnalyzer; Timeout = 420
            Flag = '\{ Cheat Mods \}';       FlagText = 'Cheat mod detected by Habibi mod analyzer' }
         @{ Title = 'Doomsday client finder'; Url = $Script:Url.Doomsday
            Flag = 'DOOMSDAY CLIENT FOUND';  FlagText = 'Doomsday client found' }
@@ -1055,7 +1083,8 @@ function Invoke-FullScan {
     )
     foreach ($x in $extras) {
         Add-Section "Extra: $($x.Title)"
-        $r = Invoke-CapturedScript $x.Title $x.Url
+        $limit = 240; if ($x.Timeout) { $limit = $x.Timeout }
+        $r = Invoke-CapturedScript $x.Title $x.Url $limit
         if ($r.TimedOut) { Add-Finding 'WARN' "$($x.Title) did not finish in time - run it from the menu" $r.Text; continue }
         if (-not $r.Text) { Add-Finding 'INFO' "$($x.Title) gave no output - run it from the menu to see why"; continue }
         if ($x.Flag -and $r.Text -match $x.Flag) { Add-Finding 'FLAG' $x.FlagText $r.Text }
