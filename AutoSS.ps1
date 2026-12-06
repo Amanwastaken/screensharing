@@ -189,6 +189,7 @@ $Script:Weights = @(
     ,@('Cheat mod detected by Yarp', 0.60)
     ,@('Cheat mod detected by Habibi', 0.45)
     ,@('tampered or disallowed mods', 0.15)
+    ,@('possible false flag', 0.05)
     ,@('flagged prefetch files', 0.10)
     ,@('ShellSearch found', 0.05)
     ,@('theseus\.jar but contains extra', 0.85)
@@ -1063,17 +1064,28 @@ function Invoke-FullScan {
     Write-Host ''
     $mods = Read-Host '  Mods folder for the mod analyzers (press Enter to find it automatically)'
     $env:SS_MODS = "$mods".Trim().Trim('"')
+    if (-not $env:SS_MODS) {
+        $j = Get-CimInstance Win32_Process -Filter "Name like 'java%'" | Where-Object { $_.CommandLine -match '--gameDir' } | Select-Object -First 1
+        if ($j) {
+            $m = [regex]::Match([string]$j.CommandLine, '--gameDir\s+("([^"]+)"|(\S+))')
+            $gd = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+            $md = Join-Path $gd 'mods'
+            if (Test-Path -LiteralPath $md) { $env:SS_MODS = $md; Write-Host "  Using the running game's mods folder: $md" -ForegroundColor DarkGray }
+        }
+    }
 
     foreach ($k in $Script:Checks.Keys) { & $Script:Checks[$k].Fn }
 
     $extras = @(
         @{ Title = 'Mod analyzer (Yarp)';   Url = $Script:Url.ModAnalyzer; Timeout = 420
            Flag = 'CHEAT MOD DETECTED';     FlagText = 'Cheat mod detected by Yarp mod analyzer'
+           FalseFlag = '! May be a false flag'; FalseFlagText = 'Yarp flagged a mod but marked it as a possible false flag - check it yourself'
            Warn = 'TAMPERED MOD|DISALLOWED MOD DETECTED'; WarnText = 'Yarp mod analyzer found tampered or disallowed mods' }
         @{ Title = 'Mod analyzer (Habibi)'; Url = $Script:Url.HabibiAnalyzer; Timeout = 420
-           Flag = '\{ Cheat Mods \}';       FlagText = 'Cheat mod detected by Habibi mod analyzer' }
+           Flag = '\{ Cheat Mods \}';       FlagText = 'Cheat mod detected by Habibi mod analyzer'
+           Fail = 'Invalid Path';           FailText = 'Habibi mod analyzer did not run: mods folder not found - run [H] and paste the path' }
         @{ Title = 'Doomsday client finder'; Url = $Script:Url.Doomsday
-           Flag = 'DOOMSDAY CLIENT FOUND';  FlagText = 'Doomsday client found' }
+           Flag = 'DOOMSDAY CLIENT FOUND!'; FlagText = 'Doomsday client found' }
         @{ Title = 'Prefetch integrity (Red Lotus)'; Url = "$Script:Repo/RedLotusPrefetchIntegrityAnalyzer.ps1"
            Warn = 'Suspicius PFs';          WarnText = 'Prefetch integrity analyzer flagged prefetch files' }
         @{ Title = 'PowerShell event logs (ShellSearch)'; Url = $Script:Url.ShellSearch
@@ -1087,8 +1099,15 @@ function Invoke-FullScan {
         $r = Invoke-CapturedScript $x.Title $x.Url $limit
         if ($r.TimedOut) { Add-Finding 'WARN' "$($x.Title) did not finish in time - run it from the menu" $r.Text; continue }
         if (-not $r.Text) { Add-Finding 'INFO' "$($x.Title) gave no output - run it from the menu to see why"; continue }
-        if ($x.Flag -and $r.Text -match $x.Flag) { Add-Finding 'FLAG' $x.FlagText $r.Text }
-        elseif ($x.Warn -and $r.Text -match $x.Warn) { Add-Finding 'WARN' $x.WarnText $r.Text }
+        # markers are matched case-sensitively: "No Doomsday Client found" must not match "DOOMSDAY CLIENT FOUND!"
+        if ($x.Fail -and $r.Text -cmatch $x.Fail) { Add-Finding 'INFO' $x.FailText $r.Text; continue }
+        $flagHits = 0; if ($x.Flag) { $flagHits = ([regex]::Matches($r.Text, $x.Flag)).Count }
+        if ($flagHits -gt 0) {
+            $falseHits = 0; if ($x.FalseFlag) { $falseHits = ([regex]::Matches($r.Text, [regex]::Escape($x.FalseFlag))).Count }
+            if ($falseHits -ge $flagHits) { Add-Finding 'WARN' $x.FalseFlagText $r.Text }
+            else { Add-Finding 'FLAG' $x.FlagText $r.Text }
+        }
+        elseif ($x.Warn -and $r.Text -cmatch $x.Warn) { Add-Finding 'WARN' $x.WarnText $r.Text }
         else { Add-Finding 'OK' "$($x.Title): nothing flagged" $r.Text }
     }
     Save-Report
