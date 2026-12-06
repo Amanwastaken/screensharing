@@ -233,7 +233,17 @@ function Get-FindingWeight([string]$Level, [string]$Text) {
 }
 
 # Level: OK, INFO, WARN (look closer), FLAG (strong red flag)
+# Never print login secrets: Minecraft launchers pass the account's session token on the command line
+function Hide-Secrets([string]$s) {
+    if (-not $s) { return $s }
+    $s = $s -replace '(?i)(--(accessToken|session|xuid|clientId|msaToken|refreshToken)\s+)("[^"]*"|\S+)', '$1[hidden]'
+    $s = $s -replace '(?i)((access_?token|session_?id|refresh_?token|auth_?token)\s*[=:]\s*)("[^"]*"|[^\s&;,]+)', '$1[hidden]'
+    $s = $s -replace 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[hidden token]'
+    return $s
+}
+
 function Add-Finding([string]$Level, [string]$Text, [string]$Detail = '') {
+    $Text = Hide-Secrets $Text; $Detail = Hide-Secrets $Detail
     $Script:Current.Items.Add([pscustomobject]@{ Level = $Level; Text = $Text; Detail = $Detail; Weight = (Get-FindingWeight $Level $Text); Section = $Script:Current.Title })
     $color = @{ OK = 'Green'; INFO = 'Gray'; WARN = 'Yellow'; FLAG = 'Red' }[$Level]
     Write-Host ('[{0}] {1}' -f $Level, $Text) -ForegroundColor $color
