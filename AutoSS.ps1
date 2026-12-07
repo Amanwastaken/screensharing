@@ -347,7 +347,19 @@ $(if ($v.Top) { ($v.Top | ForEach-Object { "<div class='item'><span class='lvl $
         }
     }
     [void]$sb.Append('</body></html>')
-    [IO.File]::WriteAllText($file, $sb.ToString(), [Text.Encoding]::UTF8)
+    # Desktop can be blocked (OneDrive, Controlled Folder Access) - fall back to folders that are always writable
+    $name = Split-Path $file -Leaf
+    $saved = $null
+    foreach ($try in @($file, (Join-Path 'C:\SSReport' $name), (Join-Path $env:TEMP $name))) {
+        try {
+            $dir = Split-Path $try -Parent
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+            [IO.File]::WriteAllText($try, $sb.ToString(), [Text.Encoding]::UTF8)
+            if (Test-Path -LiteralPath $try) { $saved = $try; break }
+        } catch { Write-Host "  Could not save to $try ($($_.Exception.Message))" -ForegroundColor DarkYellow }
+    }
+    if (-not $saved) { Write-Host 'Report could NOT be saved anywhere - take screenshots of this window.' -ForegroundColor Red; return }
+    $file = $saved
     Write-Summary $v
     Write-Host "Report saved: $file" -ForegroundColor Green
     Start-Process $file
