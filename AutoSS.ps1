@@ -1,4 +1,4 @@
-# Tonytheboi Auto Screenshare by tonytheboi (github.com/tonytheboi/Tonytheboi-Auto-SS-Tool, commit cc60349).
+﻿# Tonytheboi Auto Screenshare by tonytheboi (github.com/tonytheboi/Tonytheboi-Auto-SS-Tool, commit cc60349).
 # Hosted copy: scripts load from this repo, and downloaded programs are pinned to reviewed versions.
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
@@ -788,29 +788,136 @@ function Get-VersionVerdict([string]$dir) {
     return [pscustomobject]@{ Kind = 'vanilla'; Why = 'jar not downloaded' }
 }
 
-function Test-Mods {
-    Add-Section 'Mods folders'
-    # Only the instance that is actually running: read --gameDir from the game's command line
-    $dirs = @()
-    $running = @(Get-CimInstance Win32_Process -Filter "Name like 'java%'" | Where-Object { $_.CommandLine -match '--gameDir|net\.minecraft|fabric|forge|quilt|lunar' })
-    foreach ($proc in $running) {
-        $m = [regex]::Match([string]$proc.CommandLine, '--gameDir\s+("([^"]+)"|(\S+))')
-        if ($m.Success) {
-            $gd = $m.Groups[2].Value; if (-not $gd) { $gd = $m.Groups[3].Value }
-            $dirs += Join-Path $gd 'mods'
-            Add-Finding 'INFO' "Checking the running instance only (PID $($proc.ProcessId)): $gd"
+# ---------------------------------------------------------------------
+#  Mods folder detection - vanilla launcher, Prism/MultiMC, Modrinth, CurseForge,
+#  and third-party clients (Lunar, Feather, NoRisk, Dawn, Leaf, Fast Client, Badlion...)
+# ---------------------------------------------------------------------
+$Script:ClientDirPattern = '(?i)^\.?(minecraft|lunarclient|feather|norisk|dawn|leaf|fast.?client|badlion|salwyrr|prism|multimc|polymc|atlauncher|gdlauncher|modrinth|curseforge|tlauncher|sklauncher|labymod|silent|essential|pvplounge|meteor)'
+$Script:SkipDirs = '(?i)^(saves|libraries|assets|jre|runtime|java|cache|caches|logs|crash-reports|screenshots|resourcepacks|shaderpacks|texturepacks|natives|webcache|blob_storage|GPUCache|Code Cache|node_modules|backups|replay_recordings|\.git)$'
+
+# Folders that directly hold .jar files and sit inside a folder whose name ends in "mods"
+function Find-ModJarDirs([string]$Root, [int]$MaxDepth = 7) {
+    $found = New-Object System.Collections.Generic.List[string]
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root -PathType Container)) { return $found }
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue(@($Root, 0, ((Split-Path $Root -Leaf) -match '(?i)mods$')))
+    $seen = 0
+    while ($queue.Count -gt 0 -and $seen -lt 4000) {
+        $item = $queue.Dequeue(); $dir = $item[0]; $depth = $item[1]; $inMods = $item[2]; $seen++
+        if ($inMods) {
+            $hasJar = @(Get-ChildItem -LiteralPath $dir -Filter *.jar -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($hasJar) { $found.Add($dir) }
+        }
+        if ($depth -ge $MaxDepth) { continue }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($sub.Name -match $Script:SkipDirs) { continue }
+            if ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $queue.Enqueue(@($sub.FullName, ($depth + 1), ($inMods -or ($sub.Name -match '(?i)mods$'))))
         }
     }
-    if ($running -and -not $dirs) {
-        Add-Finding 'WARN' 'Minecraft is running but its game folder could not be read from the command line - falling back to checking every known mods folder'
+    return $found
+}
+
+# Cut a path found inside a command line back until it exists (handles spaces in paths)
+function Resolve-CmdPath([string]$p) {
+    $p = $p.Trim().Trim('"').TrimEnd('\')
+    for ($i = 0; $i -lt 12 -and $p; $i++) {
+        if (Test-Path -LiteralPath $p) { return $p }
+        $cut = $p.LastIndexOf(' ')
+        if ($cut -lt 3) { return $null }
+        $p = $p.Substring(0, $cut).TrimEnd('\')
     }
-    if (-not $dirs) {
-        if (-not $running) { Add-Finding 'INFO' 'Minecraft is not running - checking every known mods folder instead of just the launched one' }
-        $dirs += Join-Path $env:APPDATA '.minecraft\mods'
-        $dirs += Get-ChildItem (Join-Path $env:APPDATA 'PrismLauncher\instances\*\*\mods') -Directory | ForEach-Object FullName
-        $dirs += Get-ChildItem (Join-Path $env:APPDATA 'ModrinthApp\profiles\*\mods') -Directory | ForEach-Object FullName
-        $dirs += Get-ChildItem (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances\*\mods') -Directory | ForEach-Object FullName
-        $dirs += Get-ChildItem (Join-Path $env:APPDATA '.feather\*\mods') -Directory | ForEach-Object FullName
+    return $null
+}
+
+# The client's own top folder for a path, e.g. C:\Users\x\.lunarclient or %APPDATA%\.feather
+function Get-ClientRoot([string]$p) {
+    foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $base) { continue }
+        $b = $base.TrimEnd('\') + '\'
+        if ($p.StartsWith($b, [StringComparison]::OrdinalIgnoreCase)) {
+            $rest = $p.Substring($b.Length)
+            $first = ($rest -split '\\')[0]
+            if ($first -and $first -notmatch '(?i)^(AppData|Local|Roaming|Desktop|Documents|Downloads|OneDrive.*|Temp)$') { return Join-Path $base $first }
+        }
+    }
+    return $null
+}
+
+# Returns candidate mods folders, best first. Each: Path, Why, Score, Running, NewestJar
+function Get-ModsCandidates {
+    $cands = @{}
+    function Add-Cand([string]$path, [string]$why, [int]$score, [bool]$running) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) { return }
+        $key = $path.TrimEnd('\').ToLower()
+        if ($cands.ContainsKey($key)) {
+            $c = $cands[$key]; $c.Score += $score; if ($running) { $c.Running = $true }
+            if ($c.Why -notmatch [regex]::Escape($why)) { $c.Why += "; $why" }
+            return
+        }
+        $newest = Get-ChildItem -LiteralPath $path -Filter *.jar -File -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $cands[$key] = [pscustomobject]@{ Path = $path.TrimEnd('\'); Why = $why; Score = $score; Running = $running
+                                         NewestJar = $(if ($newest) { $newest.LastWriteTime } else { [datetime]::MinValue }) }
+    }
+
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name like 'java%'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine })
+    foreach ($proc in $procs) {
+        $cl = [string]$proc.CommandLine
+        if ($cl -notmatch '(?i)minecraft|fabric|forge|quilt|lunar|feather|norisk|dawn|leaf|badlion|--gameDir|--version|ichor') { continue }
+        $roots = @{}
+        # 1) --gameDir
+        $m = [regex]::Match($cl, '--gameDir\s+("([^"]+)"|(\S+))')
+        if ($m.Success) {
+            $gd = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+            foreach ($d in (Find-ModJarDirs (Join-Path $gd 'mods') 3)) { Add-Cand $d "running game's --gameDir (PID $($proc.ProcessId))" 50 $true }
+            $r = Get-ClientRoot $gd; if ($r) { $roots[$r] = 1 }
+        }
+        # 2) every path on the command line: mod jars passed directly (Lunar --ichorExternalFiles, classpath, -Dfabric.addMods...)
+        foreach ($pm in [regex]::Matches($cl, '[A-Za-z]:\\(?:(?!\s+--?[A-Za-z])[^"<>|\r\n,;*?=:])+')) {
+            $p = Resolve-CmdPath $pm.Value
+            if (-not $p) { continue }
+            if ($p -match '(?i)\.jar$') {
+                $dir = Split-Path $p -Parent
+                if ($dir -match '(?i)\\[^\\]*mods(\\|$)' -and $dir -notmatch '(?i)\\libraries\\') {
+                    Add-Cand $dir "mod jar loaded by the running game (PID $($proc.ProcessId))" 100 $true
+                }
+            }
+            $r = Get-ClientRoot $p; if ($r) { $roots[$r] = 1 }
+        }
+        # 3) the java.exe's own location (clients ship their own Java inside their folder)
+        if ($proc.ExecutablePath) { $r = Get-ClientRoot $proc.ExecutablePath; if ($r) { $roots[$r] = 1 } }
+        # 4) search the running client's folders
+        foreach ($root in $roots.Keys) {
+            if ($root -match '(?i)\\(Java|Eclipse Adoptium|Microsoft|Common Files|WindowsApps)$') { continue }
+            foreach ($d in (Find-ModJarDirs $root 7)) { Add-Cand $d "inside running client folder $(Split-Path $root -Leaf)" 10 $true }
+        }
+    }
+
+    # Nothing running (or nothing found from it): every known launcher/client folder
+    if (-not ($cands.Values | Where-Object Running)) {
+        foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE)) {
+            if (-not $base) { continue }
+            foreach ($d in @(Get-ChildItem -LiteralPath $base -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $Script:ClientDirPattern })) {
+                foreach ($md in (Find-ModJarDirs $d.FullName 7)) { Add-Cand $md "found in $($d.Name)" 1 $false }
+            }
+        }
+        foreach ($md in (Find-ModJarDirs (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances') 3)) { Add-Cand $md 'found in CurseForge' 1 $false }
+    }
+    return @($cands.Values | Sort-Object @{ Expression = 'Score'; Descending = $true }, @{ Expression = 'NewestJar'; Descending = $true })
+}
+
+function Test-Mods {
+    Add-Section 'Mods folders'
+    $cands = @(Get-ModsCandidates)
+    $running = @($cands | Where-Object Running)
+    if ($running) {
+        foreach ($c in $running) { Add-Finding 'INFO' "Running instance mods folder: $($c.Path)" $c.Why }
+        $dirs = @($running | ForEach-Object Path)
+    } else {
+        $javaUp = @(Get-CimInstance Win32_Process -Filter "Name like 'java%'" -ErrorAction SilentlyContinue)
+        if ($javaUp) { Add-Finding 'WARN' 'Java is running but its mods folder could not be worked out - checking every known mods folder' }
+        else { Add-Finding 'INFO' 'Minecraft is not running - checking every known mods folder instead of just the launched one' }
+        $dirs = @($cands | ForEach-Object Path)
     }
     $dirs = $dirs | Where-Object { $_ -and (Test-Path $_) } | Sort-Object -Unique
     if (-not $dirs) { Add-Finding 'INFO' 'No mods folders found'; return }
@@ -1077,12 +1184,20 @@ function Invoke-FullScan {
     $mods = Read-Host '  Mods folder for the mod analyzers (press Enter to find it automatically)'
     $env:SS_MODS = "$mods".Trim().Trim('"')
     if (-not $env:SS_MODS) {
-        $j = Get-CimInstance Win32_Process -Filter "Name like 'java%'" | Where-Object { $_.CommandLine -match '--gameDir' } | Select-Object -First 1
-        if ($j) {
-            $m = [regex]::Match([string]$j.CommandLine, '--gameDir\s+("([^"]+)"|(\S+))')
-            $gd = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
-            $md = Join-Path $gd 'mods'
-            if (Test-Path -LiteralPath $md) { $env:SS_MODS = $md; Write-Host "  Using the running game's mods folder: $md" -ForegroundColor DarkGray }
+        Write-Host '  Looking for the mods folder of the running game/client...' -ForegroundColor DarkGray
+        $cands = @(Get-ModsCandidates)
+        if ($cands) {
+            $env:SS_MODS = $cands[0].Path
+            $src = if ($cands[0].Running) { 'running game' } else { 'Minecraft not running - newest mods folder found' }
+            Write-Host "  Using ($src): $($env:SS_MODS)" -ForegroundColor Green
+            Write-Host "    why: $($cands[0].Why)" -ForegroundColor DarkGray
+            $others = @($cands | Select-Object -Skip 1 -First 6)
+            if ($others) {
+                Write-Host '  Other mods folders found (checked in the Mods section; rerun M/H with one of these if needed):' -ForegroundColor DarkGray
+                $others | ForEach-Object { Write-Host "    $($_.Path)" -ForegroundColor DarkGray }
+            }
+        } else {
+            Write-Host '  No mods folder found - the mod analyzers will report an invalid path.' -ForegroundColor DarkYellow
         }
     }
 
@@ -1129,6 +1244,14 @@ function Invoke-FullScan {
     if ($a -notmatch '^(n|no)$') { Start-RemoteScript $Script:Url.BamScript 'BAM parser (spokwn)' }
 }
 
+function Show-DetectedMods {
+    $c = @(Get-ModsCandidates) | Select-Object -First 1
+    if ($c) {
+        try { Set-Clipboard -Value $c.Path } catch {}
+        Write-Host "Mods folder: $($c.Path)  (copied - paste it when the analyzer asks)" -ForegroundColor Green
+    } else { Write-Host 'No mods folder found automatically - type the path when the analyzer asks.' -ForegroundColor DarkYellow }
+}
+
 function Start-RemoteScript([string]$Url, [string]$Title) {
     Write-Host "Opening $Title in a new window..." -ForegroundColor DarkGray
     $cmd = "`$host.UI.RawUI.WindowTitle = '$Title'; Invoke-Expression (Invoke-RestMethod '$Url')"
@@ -1138,8 +1261,8 @@ function Start-RemoteScript([string]$Url, [string]$Title) {
 function Invoke-ExternalTool([string]$key) {
     switch ($key) {
         'S' { Start-RemoteScript $Script:Url.Services 'Services check (lilith)' }
-        'M' { Start-RemoteScript $Script:Url.ModAnalyzer 'Yarp Mod Analyzer' }
-        'H' { Start-RemoteScript $Script:Url.HabibiAnalyzer 'Habibi Mod Analyzer' }
+        'M' { Show-DetectedMods; Start-RemoteScript $Script:Url.ModAnalyzer 'Yarp Mod Analyzer' }
+        'H' { Show-DetectedMods; Start-RemoteScript $Script:Url.HabibiAnalyzer 'Habibi Mod Analyzer' }
         'D' { Start-RemoteScript $Script:Url.Doomsday 'Doomsday Finder (lilith)' }
         'E' { Start-RemoteScript $Script:Url.ShellSearch 'ShellSearch - PowerShell event logs (lilith)' }
         'T' { Start-RemoteScript $Script:Url.Schedules 'Scheduled tasks, unsigned + suspicious (lilith)' }

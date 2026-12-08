@@ -14,7 +14,7 @@ irm https://raw.githubusercontent.com/Amanwastaken/screensharing/main/AutoSS.ps1
 
 Choose **[0] FULL SCAN** for everything in one go:
 
-1. Asks once for the mods folder (Enter = find it automatically)
+1. Asks once for the mods folder (Enter = find it automatically: reads the running game's command line, so it works with the vanilla launcher, Prism/MultiMC, Modrinth, CurseForge and clients like Lunar, Feather, NoRisk, Dawn, Leaf, Fast Client and Badlion; if Minecraft isn't running it picks the newest mods folder from every known launcher/client folder)
 2. Runs all 12 built-in checks
 3. Runs the extra scripts hidden in the background (Yarp + Habibi mod analyzers, Doomsday finder, Red Lotus prefetch integrity, ShellSearch, scheduled tasks), answering their prompts automatically and putting their full output into the report
 4. Saves one HTML report to the Desktop with a suspicion score and the top reasons (cheat mods and Doomsday hits count heavily)
