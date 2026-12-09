@@ -1,4 +1,4 @@
-﻿# Tonytheboi Auto Screenshare by tonytheboi (github.com/tonytheboi/Tonytheboi-Auto-SS-Tool, commit cc60349).
+# Tonytheboi Auto Screenshare by tonytheboi (github.com/tonytheboi/Tonytheboi-Auto-SS-Tool, commit cc60349).
 # Hosted copy: scripts load from this repo, and downloaded programs are pinned to reviewed versions.
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
