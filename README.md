@@ -15,8 +15,9 @@ irm https://raw.githubusercontent.com/Amanwastaken/screensharing/main/AutoSS.ps1
 Choose **[0] FULL SCAN** for everything in one go:
 
 1. Asks once for the mods folder (Enter = find it automatically: reads the running game's command line, so it works with the vanilla launcher, Prism/MultiMC, Modrinth, CurseForge and clients like Lunar, Feather, NoRisk, Dawn, Leaf, Fast Client and Badlion; if Minecraft isn't running it picks the newest mods folder from every known launcher/client folder)
-2. Runs all 12 built-in checks
+2. Runs all 13 built-in checks, including execution history that survives a disabled SysMain/prefetch (PCA launch log, UserAssist, MuiCache), who and when SysMain was turned off, and windows hidden from screen capture
 3. Runs the extra scripts hidden in the background (Yarp + Habibi mod analyzers, Doomsday finder, Red Lotus prefetch integrity, ShellSearch, scheduled tasks), answering their prompts automatically and putting their full output into the report
+   Known false flags are downgraded to WARN: Yarp hits on legit mods whose size matches Modrinth (PuzzlesLib, HeroBot, Voice Chat, crystal optimizers, ...) and Doomsday hits on Java's own `public_suffix_list.dat`.
 4. Saves one HTML report to the Desktop with a suspicion score and the top reasons (cheat mods and Doomsday hits count heavily)
 5. Offers to open Spokwn's BAM report (programs run, with signatures) in the browser
 

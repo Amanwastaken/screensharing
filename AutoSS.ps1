@@ -12,7 +12,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 # ------------------------------ settings -----------------------------
-$Script:Version   = '1.5'
+$Script:Version   = '1.6'
 $Script:ToolDir   = Join-Path $env:ProgramData 'TonytheboiAutoSS'
 $Script:RecentHrs = 24          # "recent" window for most checks
 
@@ -51,6 +51,9 @@ $Script:CheatWords = @(
     # Hiders
     'hidetoolz','processhider'
 )
+
+# Known-harmless names that contain a cheat word (Medal's capture helper, etc.)
+$Script:BenignNames = '(?i)inject-helper(32|64)?(-v\d+)?\.exe|medal-hook|discordhookhelper|overlayinjector|nvidia'
 
 # Folders where jars are expected (game, launchers, Java installs)
 $Script:KnownJarDirs = '(?i)\\\.minecraft\\|\\minecraft\\|\\\.lunarclient\\|\\lunarclient|\\badlion|\\\.feather|\\feather|\\prismlauncher\\|\\multimc|\\polymc|\\modrinthapp\\|\\curseforge\\|\\\.tlauncher|\\tlauncher|\\atlauncher|\\gdlauncher|\\salwyrr|\\labymod|\\java\\|\\jdk|\\jre|\\eclipse adoptium|\\zulu|\\microsoft\.4297127d64ec6|\\program files\\'
@@ -102,6 +105,7 @@ function Convert-DevicePath([string]$p) {
 
 function Test-CheatWord([string]$text) {
     if (-not $text) { return $null }
+    if ($text -match $Script:BenignNames) { return $null }
     $t = $text.ToLower()
     foreach ($w in $Script:CheatWords) { if ($t.Contains($w)) { return $w } }
     return $null
@@ -471,7 +475,7 @@ function Test-JavawModules($p) {
     $javaHome = ''
     if ($p.ExecutablePath) { $javaHome = Split-Path (Split-Path $p.ExecutablePath -Parent) -Parent }
     # Natives the game and common mods unpack and load (often unsigned)
-    $knownNative = '(?i)lwjgl|glfw|openal|jemalloc|jinput|jnidispatch|\bjna|discord|sqlite|zstd|lz4|rocksdb|jcef|libcef|chrome_elf|libGLESv2|libEGL|d3dcompiler|vulkan|nvoglv|atio6axx|ig\d+icd|amdxx|nvd3dum|OverlayHook|gameoverlay|RTSSHooks|obs-|graphics-hook|nahimic|sonic|nvspcap|opus4j|rnnoise4j|speex4j|lame4j'
+    $knownNative = '(?i)lwjgl|glfw|openal|jemalloc|jinput|jnidispatch|\bjna|discord|sqlite|zstd|lz4|rocksdb|jcef|libcef|chrome_elf|libGLESv2|libEGL|d3dcompiler|vulkan|nvoglv|atio6axx|ig\d+icd|amdxx|nvd3dum|OverlayHook|gameoverlay|RTSSHooks|obs-|graphics-hook|nahimic|sonic|nvspcap|opus4j|rnnoise4j|speex4j|lame4j|imgui|onnxruntime|c2me-opts-natives|plusrenderer|EOSSDK|eos_jni|xaudio2|medal-hook'
     $flaggedHook = @(); $unsigned = @(); $other = @()
     foreach ($m in $mods) {
         if ($m -like "$env:windir\*") { continue }
@@ -501,6 +505,26 @@ function Test-Services {
         if ($s.State -eq 'Running' -and $s.StartMode -ne 'Disabled') { Add-Finding 'OK' "$n running ($($s.StartMode))" }
         else { Add-Finding $crit[$n] "$n is $($s.State), start mode $($s.StartMode)" }
     }
+    # SysMain off = prefetch stops recording. Find when it was changed and by which account.
+    $sm = Get-CimInstance Win32_Service -Filter "Name='SysMain'"
+    if ($sm -and ($sm.State -ne 'Running' -or $sm.StartMode -eq 'Disabled')) {
+        $lastPf = Get-ChildItem 'C:\Windows\Prefetch' -Filter '*.pf' -Force | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $chg = @()
+        foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7040 } -MaxEvents 5000) {
+            if ($e.Message -notmatch '(?i)SysMain|Superfetch') { continue }
+            $who = ''
+            if ($e.UserId) { try { $who = $e.UserId.Translate([Security.Principal.NTAccount]).Value } catch { $who = "$($e.UserId)" } }
+            $chg += ('{0}  by {1}  {2}' -f $e.TimeCreated, $who, ($e.Message -replace '\s+', ' '))
+            if ($chg.Count -ge 10) { break }
+        }
+        $txt = 'Newest prefetch file: '
+        if ($lastPf) { $txt += ('{0} ({1}) - nothing run after this is in prefetch' -f $lastPf.LastWriteTime, $lastPf.Name) } else { $txt += 'none' }
+        if ($chg) { $txt += "`nSysMain start-type changes (System log, newest first):`n" + ($chg -join "`n") }
+        else { $txt += "`nNo SysMain start-type change found in the System log (the log may not reach back far enough)" }
+        $txt += "`nSee 'Execution history without prefetch' (PCA, UserAssist, MuiCache) for what ran since."
+        Add-Finding 'WARN' 'SysMain is off - when and by which account it was changed' $txt
+    }
+
     $bam = Get-CimInstance Win32_SystemDriver -Filter "Name='bam'"
     if (-not $bam) { Add-Finding 'WARN' 'BAM driver not present (older Windows build?)' }
     elseif ($bam.State -ne 'Running') { Add-Finding 'FLAG' "BAM driver is $($bam.State), start mode $($bam.StartMode)" }
@@ -572,6 +596,15 @@ function Test-PSHistory {
         }
         if ($hits) { Add-Finding 'WARN' "$user - $($hits.Count) suspicious command(s) in history (deleting, downloading, logs, services)" ($hits -join "`n") }
         else { Add-Finding 'OK' "$user - no suspicious commands in history" }
+    }
+    if (Test-Path $mine) {
+        $hf = Get-Item $mine -Force
+        $n = @(Get-Content $mine).Count
+        $evCount = 0
+        foreach ($ln in 'Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational') { $ll = Get-WinEvent -ListLog $ln; if ($ll) { $evCount += $ll.RecordCount } }
+        if ($n -lt 20 -and $evCount -gt 1000) {
+            Add-Finding 'WARN' "PowerShell history for $env:USERNAME has only $n commands but the PowerShell event logs hold $evCount events - the history file may have been deleted and restarted" "History file created $($hf.CreationTime), last written $($hf.LastWriteTime)"
+        }
     }
 }
 
@@ -886,10 +919,12 @@ function Get-ModsCandidates {
         }
         # 3) the java.exe's own location (clients ship their own Java inside their folder)
         if ($proc.ExecutablePath) { $r = Get-ClientRoot $proc.ExecutablePath; if ($r) { $roots[$r] = 1 } }
-        # 4) search the running client's folders
+        # 4) search the running client's folders. These only count as the running instance
+        #    when the command line gave no direct hint (otherwise every profile of the launcher would).
+        $direct = @($cands.Values | Where-Object Running).Count
         foreach ($root in $roots.Keys) {
             if ($root -match '(?i)\\(Java|Eclipse Adoptium|Microsoft|Common Files|WindowsApps)$') { continue }
-            foreach ($d in (Find-ModJarDirs $root 7)) { Add-Cand $d "inside running client folder $(Split-Path $root -Leaf)" 10 $true }
+            foreach ($d in (Find-ModJarDirs $root 7)) { Add-Cand $d "inside running client folder $(Split-Path $root -Leaf)" 10 ($direct -eq 0) }
         }
     }
 
@@ -913,6 +948,10 @@ function Test-Mods {
     if ($running) {
         foreach ($c in $running) { Add-Finding 'INFO' "Running instance mods folder: $($c.Path)" $c.Why }
         $dirs = @($running | ForEach-Object Path)
+        $rest = @($cands | Where-Object { -not $_.Running })
+        if ($rest) {
+            Add-Finding 'INFO' "$($rest.Count) other mods folder(s) in the same launcher - not loaded by the running game, not analyzed below" (($rest | ForEach-Object { '{0}   newest jar: {1}' -f $_.Path, $(if ($_.NewestJar -gt [datetime]::MinValue) { $_.NewestJar } else { '-' }) }) -join "`n")
+        }
     } else {
         $javaUp = @(Get-CimInstance Win32_Process -Filter "Name like 'java%'" -ErrorAction SilentlyContinue)
         if ($javaUp) { Add-Finding 'WARN' 'Java is running but its mods folder could not be worked out - checking every known mods folder' }
@@ -1085,6 +1124,90 @@ function Test-Misc {
     else { Add-Finding 'OK' 'No running clickers, macro tools or keyword matches' }
     $mice = @($procs | Where-Object { $_.Name -match '(?i)razer|synapse|lghub|logi|steelseries|corsair|icue|glorious|roccat|swarm|hyperx|ngenuity' } | ForEach-Object Name | Sort-Object -Unique)
     if ($mice) { Add-Finding 'INFO' "Mouse/peripheral software running (check for macros): $($mice -join ', ')" }
+
+    # Windows excluded from screen capture (SetWindowDisplayAffinity): a menu/overlay the screenshare never shows
+    if (-not ('SSWda' -as [type])) {
+        Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class SSWda{public delegate bool P(IntPtr h,IntPtr l);[DllImport("user32")]public static extern bool EnumWindows(P p,IntPtr l);[DllImport("user32")]public static extern bool GetWindowDisplayAffinity(IntPtr h,out uint a);[DllImport("user32")]public static extern int GetWindowThreadProcessId(IntPtr h,out int p);}'
+    }
+    if ('SSWda' -as [type]) {
+        $global:SSWdaHits = @(); $global:SSWdaCount = 0
+        [void][SSWda]::EnumWindows({ param($h, $l)
+            $global:SSWdaCount++
+            $a = [uint32]0
+            if ([SSWda]::GetWindowDisplayAffinity($h, [ref]$a) -and $a -ne 0) {
+                $wp = 0; [void][SSWda]::GetWindowThreadProcessId($h, [ref]$wp)
+                $global:SSWdaHits += ('PID {0}  affinity {1}  {2}' -f $wp, $a, (Get-Process -Id $wp).Path)
+            }
+            $true }, [IntPtr]::Zero)
+        $hits = @($global:SSWdaHits | Sort-Object -Unique)
+        if ($hits) { Add-Finding 'FLAG' 'Windows hidden from screen capture - they do not show on the screenshare (password managers and DRM video also do this; check each)' ($hits -join "`n") }
+        else { Add-Finding 'OK' "No windows hidden from screen capture ($($global:SSWdaCount) windows checked)" }
+    }
+}
+
+function Test-ExecHistory {
+    Add-Section 'Execution history without prefetch (PCA, UserAssist, MuiCache)'
+    $since = (Get-Date).AddDays(-30)
+    $skip = '(?i)^[A-Za-z]:\\Windows\\|\\Program Files( \(x86\))?\\|\\WindowsApps\\'
+
+    # PCA (Windows 11 22H2+): one line per launched program, times in UTC. Written even when SysMain is off.
+    $pca = 'C:\Windows\appcompat\pca\PcaAppLaunchDic.txt'
+    if (Test-Path $pca) {
+        $rows = @()
+        foreach ($l in Get-Content $pca) {
+            $parts = $l -split '\|'
+            if ($parts.Count -lt 2) { continue }
+            $t = [datetime]::MinValue
+            if (-not [datetime]::TryParse($parts[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { continue }
+            if ($t -lt $since -or $parts[0] -match $skip) { continue }
+            $rows += [pscustomobject]@{ Time = $t; Path = $parts[0] }
+        }
+        $rows = @($rows | Sort-Object Time -Descending)
+        Add-Finding 'INFO' "PCA: $($rows.Count) program launch(es) outside Windows/Program Files in the last 30 days (local time)" (($rows | ForEach-Object { '{0}  [{1}]  {2}' -f $_.Time, $(if (Test-Path -LiteralPath $_.Path) { 'exists' } else { 'deleted' }), $_.Path }) -join "`n")
+        $odd = @($rows | Where-Object { (Test-CheatWord $_.Path) -or ((Test-OddPath $_.Path) -and -not (Test-Path -LiteralPath $_.Path)) -or ($_.Path -match '(?i)\\javaw?\.exe$' -and $_.Path -notmatch $Script:KnownJarDirs) })
+        if ($odd) { Add-Finding 'WARN' 'PCA launches worth asking about (suspicious name, deleted from an odd folder, or Java outside a launcher)' (($odd | ForEach-Object { '{0}  {1}' -f $_.Time, $_.Path }) -join "`n") }
+        else { Add-Finding 'OK' 'Nothing suspicious in PCA launches' }
+    } else { Add-Finding 'INFO' 'PCA launch log not present (Windows 10 or older Windows 11)' }
+
+    # UserAssist: programs started from Explorer/Start menu, ROT13 names, last-run time + run count
+    $ua = @()
+    foreach ($k in Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist') {
+        $key = Get-Item "$($k.PSPath)\Count"
+        if (-not $key) { continue }
+        foreach ($v in $key.GetValueNames()) {
+            $b = $key.GetValue($v)
+            if ($b -isnot [byte[]] -or $b.Length -lt 68) { continue }
+            $ft = [BitConverter]::ToInt64($b, 60)
+            if ($ft -le 0) { continue }
+            $t = [DateTime]::FromFileTime($ft)
+            if ($t -lt $since) { continue }
+            $name = -join ($v.ToCharArray() | ForEach-Object { $c = [int]$_; if ($c -ge 65 -and $c -le 90) { [char](($c - 52) % 26 + 65) } elseif ($c -ge 97 -and $c -le 122) { [char](($c - 84) % 26 + 97) } else { $_ } })
+            $ua += [pscustomobject]@{ Time = $t; Runs = [BitConverter]::ToInt32($b, 4); Name = $name }
+        }
+    }
+    if ($ua) {
+        $ua = @($ua | Sort-Object Time -Descending)
+        Add-Finding 'INFO' "UserAssist: $($ua.Count) program(s) started from Explorer/Start in the last 30 days" (($ua | ForEach-Object { '{0}  {1,4} runs  {2}' -f $_.Time, $_.Runs, $_.Name }) -join "`n")
+        $odd = @($ua | Where-Object { (Test-CheatWord $_.Name) -or ($_.Name -match '^[A-Za-z]:\\' -and (Test-OddPath $_.Name)) })
+        if ($odd) { Add-Finding 'WARN' 'UserAssist entries worth asking about (suspicious name or run from Downloads/Desktop/Temp)' (($odd | ForEach-Object { '{0}  {1}' -f $_.Time, $_.Name }) -join "`n") }
+    }
+
+    # MuiCache: every exe with a GUI that has ever run for this user (no times)
+    $mui = Get-Item 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache'
+    if ($mui) {
+        $exes = @()
+        foreach ($v in $mui.GetValueNames()) {
+            if ($v -notmatch '(?i)^(.+\.exe)\.FriendlyAppName$') { continue }
+            $path = $Matches[1]
+            if ($path -match $skip) { continue }
+            $exes += [pscustomobject]@{ Path = $path; Name = [string]$mui.GetValue($v); Exists = (Test-Path -LiteralPath $path) }
+        }
+        if ($exes) {
+            Add-Finding 'INFO' "MuiCache: $($exes.Count) program(s) outside Windows/Program Files that have run at some point" (($exes | ForEach-Object { '[{0}]  {1}   ({2})' -f $(if ($_.Exists) { 'exists' } else { 'deleted' }), $_.Path, $_.Name }) -join "`n")
+            $odd = @($exes | Where-Object { (Test-CheatWord "$($_.Path) $($_.Name)") })
+            if ($odd) { Add-Finding 'WARN' 'MuiCache programs with suspicious names' (($odd | ForEach-Object { '[{0}]  {1}   ({2})' -f $(if ($_.Exists) { 'exists' } else { 'deleted' }), $_.Path, $_.Name }) -join "`n") }
+        }
+    }
 }
 
 # =====================================================================
@@ -1204,7 +1327,8 @@ function Invoke-FullScan {
     foreach ($k in $Script:Checks.Keys) { & $Script:Checks[$k].Fn }
 
     $extras = @(
-        @{ Title = 'Mod analyzer (Yarp)';   Url = $Script:Url.ModAnalyzer; Timeout = 420
+        @{ Title = 'Mod analyzer (Yarp)';   Url = $Script:Url.ModAnalyzer; Timeout = 600
+           KnownFalse = '(?i)puzzles ?lib|herobot|better ?hitreg|simple voice chat|crystal optimizer|view ?model|polyplus|poly\+|screencapper|smartsearch|chunky'
            Flag = 'CHEAT MOD DETECTED';     FlagText = 'Cheat mod detected by Yarp mod analyzer'
            FalseFlag = '! May be a false flag'; FalseFlagText = 'Yarp flagged a mod but marked it as a possible false flag - check it yourself'
            Warn = 'TAMPERED MOD|DISALLOWED MOD DETECTED'; WarnText = 'Yarp mod analyzer found tampered or disallowed mods' }
@@ -1212,7 +1336,8 @@ function Invoke-FullScan {
            Flag = '\{ Cheat Mods \}';       FlagText = 'Cheat mod detected by Habibi mod analyzer'
            Fail = 'Invalid Path';           FailText = 'Habibi mod analyzer did not run: mods folder not found - run [H] and paste the path' }
         @{ Title = 'Doomsday client finder'; Url = $Script:Url.Doomsday
-           Flag = 'DOOMSDAY CLIENT FOUND!'; FlagText = 'Doomsday client found' }
+           Flag = 'DOOMSDAY CLIENT FOUND!'; FlagText = 'Doomsday client found'
+           FalsePaths = '(?i)\\lib\\security\\public_suffix_list\.dat$' }
         @{ Title = 'Prefetch integrity (Red Lotus)'; Url = "$Script:Repo/RedLotusPrefetchIntegrityAnalyzer.ps1"
            Warn = 'Suspicius PFs';          WarnText = 'Prefetch integrity analyzer flagged prefetch files' }
         @{ Title = 'PowerShell event logs (ShellSearch)'; Url = $Script:Url.ShellSearch
@@ -1231,7 +1356,24 @@ function Invoke-FullScan {
         $flagHits = 0; if ($x.Flag) { $flagHits = ([regex]::Matches($r.Text, $x.Flag)).Count }
         if ($flagHits -gt 0) {
             $falseHits = 0; if ($x.FalseFlag) { $falseHits = ([regex]::Matches($r.Text, [regex]::Escape($x.FalseFlag))).Count }
-            if ($falseHits -ge $flagHits) { Add-Finding 'WARN' $x.FalseFlagText $r.Text }
+            # Yarp: flags on known legit mods whose size matches Modrinth are string false flags / rule-dependent
+            $known = @()
+            if ($x.KnownFalse) {
+                foreach ($blk in @($r.Text -split 'CHEAT MOD DETECTED' | Select-Object -Skip 1)) {
+                    $blk = ($blk -split 'DISALLOWED MOD|TAMPERED MOD|UNKNOWN MOD')[0]
+                    $mn = [regex]::Match($blk, 'Mod:\s*([^\r\n]+)').Groups[1].Value.Trim()
+                    if ($blk -match '! May be a false flag' -or ($mn -match $x.KnownFalse -and $blk -match 'Size matches Modrinth')) { $known += $mn }
+                }
+            }
+            # Doomsday: hits that are only known-harmless files (Java's ZIP-format public_suffix_list.dat)
+            $onlyFalsePaths = $false
+            if ($x.FalsePaths) {
+                $paths = @([regex]::Matches($r.Text, '(?im)^\s*([A-Z]:\\[^\r\n]+?)\s*$') | ForEach-Object { $_.Groups[1].Value })
+                if ($paths -and -not @($paths | Where-Object { $_ -notmatch $x.FalsePaths })) { $onlyFalsePaths = $true }
+            }
+            if ($onlyFalsePaths) { Add-Finding 'WARN' "$($x.Title): false positive - the hit is Java's own public_suffix_list.dat (a ZIP-format data file inside a Java runtime)" $r.Text }
+            elseif ($known.Count -ge $flagHits) { Add-Finding 'WARN' "Yarp flags are only known false flags or rule-dependent mods (size matches Modrinth): $(($known | Sort-Object -Unique) -join ', ')" $r.Text }
+            elseif ($falseHits -ge $flagHits) { Add-Finding 'WARN' $x.FalseFlagText $r.Text }
             else { Add-Finding 'FLAG' $x.FlagText $r.Text }
         }
         elseif ($x.Warn -and $r.Text -cmatch $x.Warn) { Add-Finding 'WARN' $x.WarnText $r.Text }
@@ -1301,6 +1443,7 @@ $Script:Checks = [ordered]@{
     '11' = @{ Name = 'Mods folders';                   Fn = { Test-Mods } }
     '12' = @{ Name = 'Defender, recycle bin, recent files, running software'; Fn = { Test-Misc } }
     '13' = @{ Name = 'Startup entries, autoclicker natives, USB devices';     Fn = { Test-Extra } }
+    '14' = @{ Name = 'Execution history without prefetch (PCA, UserAssist, MuiCache)'; Fn = { Test-ExecHistory } }
 }
 
 function Show-Menu {
