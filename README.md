@@ -105,3 +105,4 @@ iex ([Text.Encoding]::UTF8.GetString((iwr URL -UseBasicParsing).RawContentStream
 - AutoSS treats Secure Boot being off as an automatic ban "under your server rules". That's the original author's rule; ignore it if it isn't yours.
 - Results are heuristics. A flag (duplicate prefetch hash, cmd/powershell scheduled task, common cheat word in a mod) is a lead to check, not proof.
 - Run the system check **before** re-enabling any services, or you lose evidence that they were off.
+- If SysMain is disabled, prefetch stops recording. Check the "Execution history without prefetch" section (PCA, UserAssist, MuiCache) and the SysMain change log in the report instead.
